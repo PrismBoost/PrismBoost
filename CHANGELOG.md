@@ -2,7 +2,7 @@
 
 Notable changes per release. Dates are release dates on PyPI.
 
-## Unreleased
+## 0.6.0 (2026-12-17)
 
 ### Results change on upgrade
 
