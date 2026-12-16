@@ -2,6 +2,26 @@
 
 Notable changes per release. Dates are release dates on PyPI.
 
+## Unreleased
+
+### Results change on upgrade
+
+- `feature_screening`, a new parameter on both estimators and both backends, defaults to `3.0`.
+  Each node now fits its SEFR direction only on the features whose weighted correlation with the
+  node's residuals reaches a t-statistic of 3 (the strongest feature is always kept). SEFR weighs
+  every feature on its own, so before this, features unrelated to the residuals still got
+  weights and blurred the direction. Axis-aligned candidates are not screened.
+  **`feature_screening=None` reproduces 0.5.1 bit for bit**, on both backends.
+
+  With the C++ backend and default settings, 5-fold CV: log loss on 75 PMLB classification sets
+  0.809 to 0.651 (better on 64), accuracy 0.800 to 0.806 (38 wins, 30 losses, not significant);
+  R^2 on 119 regression sets 0.765 to 0.793 (better on 80), on the 62 PMLB Friedman sets 0.834
+  to 0.880, and at 100 features 0.512 to 0.880. Fit time rose 2% to 9%. The losses are mostly on
+  tables of 60 to 150 rows, the largest 0.10 R^2, 0.07 accuracy and 0.23 log loss.
+
+  The parameter is fit-time only, so the C++ model format is unchanged. A model pickled by an
+  earlier release unpickles with `feature_screening=None`, which is how it was fitted.
+
 ## 0.5.1 (2026-10-24)
 
 ### Fixed

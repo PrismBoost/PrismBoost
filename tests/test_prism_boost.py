@@ -3,7 +3,12 @@ import pickle
 import numpy as np
 import pytest
 from sklearn.base import is_classifier, is_regressor
-from sklearn.datasets import load_breast_cancer, make_classification, make_regression
+from sklearn.datasets import (
+    load_breast_cancer,
+    make_classification,
+    make_friedman1,
+    make_regression,
+)
 from sklearn.exceptions import NotFittedError
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
@@ -15,6 +20,7 @@ from prismboost.prism_boost import (
     AUTO_PARAM_NAMES,
     _mse_leaf_value,
     _newton_leaf_value,
+    _screened_feature_mask,
     _SEFRTree,
     _SEFRTreeNode,
     auto_boosting_config,
@@ -596,6 +602,129 @@ def test_unpickling_a_model_without_reg_lambda_defaults_to_zero():
     revived = PrismBoostClassifier()
     revived.__setstate__(state)
     assert revived.reg_lambda == 0.0
+
+
+# --- feature screening for the SEFR direction -----------------------------------------
+
+
+def test_screened_feature_mask_keeps_the_correlated_columns():
+    rng = np.random.RandomState(0)
+    X = rng.uniform(size=(500, 6))
+    r = 2.0 * X[:, 0] - X[:, 3] + 0.1 * rng.normal(size=500)
+    keep = _screened_feature_mask(X, r, np.ones(500), 3.0)
+    assert keep.tolist() == [True, False, False, True, False, False]
+
+
+def test_screened_feature_mask_always_keeps_the_strongest_column():
+    rng = np.random.RandomState(0)
+    X = rng.uniform(size=(40, 5))
+    r = rng.normal(size=40) + 0.2 * X[:, 2]
+    keep = _screened_feature_mask(X, r, np.ones(40), 1e6)
+    assert keep.sum() == 1
+    t_free = _screened_feature_mask(X, r, np.ones(40), 0.0)
+    assert t_free.all()
+
+
+def test_screened_feature_mask_ignores_zero_weight_rows_and_constant_columns():
+    rng = np.random.RandomState(0)
+    X = rng.uniform(size=(400, 3))
+    X[:, 2] = 0.5
+    r = rng.normal(size=400)
+    w = np.ones(400)
+    # Column 1 tracks r only on rows that carry no weight.
+    X[200:, 1] = r[200:]
+    w[200:] = 0.0
+    X[:200, 0] = r[:200]
+    keep = _screened_feature_mask(X, r, w, 3.0)
+    assert keep.tolist() == [True, False, False]
+
+
+def test_screening_restricts_the_sefr_direction_to_relevant_features():
+    rng = np.random.RandomState(0)
+    X = rng.uniform(size=(600, 30))
+    residuals = np.where(X[:, 0] + X[:, 1] > 1.0, 1.0, -1.0) + 0.1 * rng.normal(size=600)
+    p = np.full(600, 0.5)
+    w = np.ones(600)
+    roots = {}
+    for fs in (None, 3.0):
+        tree = _SEFRTree.fit(
+            X, residuals, p, w, 1, 5, 2, split_mode="sefr_only", feature_screening=fs
+        )
+        roots[fs] = np.flatnonzero(tree.root_.coef)
+    # Each of the 28 noise features passes t >= 3 about 0.3% of the time, so allow a stray one.
+    assert {0, 1} <= set(roots[3.0])
+    assert len(roots[3.0]) <= 4
+    assert len(roots[None]) == 30
+
+
+def test_feature_screening_defaults_to_three():
+    assert PrismBoostClassifier().feature_screening == 3.0
+    assert PrismBoostRegressor().feature_screening == 3.0
+
+
+@pytest.mark.parametrize("use_cpp", [True, False])
+@pytest.mark.parametrize("estimator_cls", [PrismBoostClassifier, PrismBoostRegressor])
+def test_feature_screening_zero_is_the_same_as_none(estimator_cls, use_cpp):
+    """A threshold of 0 keeps every feature; the C++ core relies on this for None."""
+    X, y = make_classification(n_samples=300, n_features=12, random_state=0)
+    kwargs = {"n_estimators": 10, "random_state": 0, "use_cpp": use_cpp}
+    off = estimator_cls(feature_screening=None, **kwargs).fit(X, y)
+    zero = estimator_cls(feature_screening=0.0, **kwargs).fit(X, y)
+    on = estimator_cls(feature_screening=3.0, **kwargs).fit(X, y)
+    assert_allclose(_raw_scores(off, X), _raw_scores(zero, X))
+    assert not np.allclose(_raw_scores(on, X), _raw_scores(off, X))
+
+
+def _raw_scores(model, X):
+    return model.decision_function(X) if is_classifier(model) else model.predict(X)
+
+
+@pytest.mark.parametrize("estimator_cls", [PrismBoostClassifier, PrismBoostRegressor])
+def test_feature_screening_agrees_between_backends(estimator_cls):
+    X, y = make_classification(n_samples=300, n_features=25, n_informative=4, random_state=0)
+    sw = np.random.RandomState(1).uniform(0.2, 3.0, size=300)
+    kwargs = {
+        "n_estimators": 15,
+        "subsample": 1.0,
+        "split_mode": "sefr_only",
+        "random_state": 0,
+        "feature_screening": 3.0,
+    }
+    cpp = estimator_cls(use_cpp=True, **kwargs).fit(X, y, sample_weight=sw)
+    python = estimator_cls(use_cpp=False, **kwargs).fit(X, y, sample_weight=sw)
+    assert_allclose(_raw_scores(cpp, X), _raw_scores(python, X), rtol=1e-6, atol=1e-8)
+
+
+@pytest.mark.parametrize("use_cpp", [True, False])
+def test_feature_screening_helps_with_many_irrelevant_features(use_cpp):
+    """Friedman #1 has 5 informative features; 95 more dilute the unscreened SEFR direction."""
+    X, y = make_friedman1(n_samples=800, n_features=100, noise=1.0, random_state=0)
+    scores = {}
+    for fs in (None, 3.0):
+        model = PrismBoostRegressor(random_state=0, use_cpp=use_cpp, feature_screening=fs)
+        scores[fs] = model.fit(X[:400], y[:400]).score(X[400:], y[400:])
+    assert scores[3.0] > scores[None] + 0.1
+
+
+@pytest.mark.parametrize("estimator_cls", [PrismBoostClassifier, PrismBoostRegressor])
+def test_negative_feature_screening_is_rejected(estimator_cls):
+    X, y = make_classification(n_samples=100, n_features=5, random_state=0)
+    with pytest.raises(ValueError, match="feature_screening"):
+        estimator_cls(feature_screening=-1.0).fit(X, y)
+
+
+@pytest.mark.parametrize("estimator_cls", [PrismBoostClassifier, PrismBoostRegressor])
+def test_unpickling_a_model_without_feature_screening_keeps_every_feature(estimator_cls):
+    """Models pickled before the parameter existed were fitted without screening: None."""
+    X, y = make_classification(n_samples=200, n_features=6, random_state=0)
+    model = estimator_cls(n_estimators=5, random_state=0).fit(X, y)
+    state = model.__getstate__()
+    state.pop("feature_screening")
+    # Unpickling skips __init__, so start from a bare instance as pickle does.
+    revived = estimator_cls.__new__(estimator_cls)
+    revived.__setstate__(state)
+    assert revived.feature_screening is None
+    assert_allclose(revived.predict(X), model.predict(X))
 
 
 # --- multiclass probability clipping --------------------------------------------------

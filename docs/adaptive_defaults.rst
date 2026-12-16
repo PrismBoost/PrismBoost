@@ -77,4 +77,5 @@ Notes
           min_samples_split=2,
           subsample=1.0,
           split_mode="hybrid_sampled",
+          feature_screening=None,  # every feature in the SEFR fit, as up to 0.5.1
       )

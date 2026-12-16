@@ -44,7 +44,7 @@ clf.fit(X_train, y_train)
 clf.max_depth_, clf.n_estimators_   # (3, 200)
 ```
 
-Class imbalance is deliberately left alone (`class_weight=None`), matching XGBoost and CatBoost defaults. To reproduce pre-0.2 behaviour, pass the old values explicitly: `n_estimators=100, learning_rate=0.1, max_depth=3, min_samples_leaf=10, min_samples_split=2, subsample=1.0, split_mode="hybrid_sampled"`.
+Class imbalance is deliberately left alone (`class_weight=None`), matching XGBoost and CatBoost defaults. To reproduce pre-0.2 behaviour, pass the old values explicitly: `n_estimators=100, learning_rate=0.1, max_depth=3, min_samples_leaf=10, min_samples_split=2, subsample=1.0, split_mode="hybrid_sampled", feature_screening=None`.
 
 ## Leaf regularization (`reg_lambda`)
 
@@ -71,6 +71,31 @@ Measured directly: over 33 PMLB datasets with Optuna tuning, `reg_lambda` is neu
 (13 wins, 16 losses, median difference 0.0000). It acts on calibrated probabilities, so tune it
 when you score with a proper scoring rule such as log loss, or when classes are imbalanced, and
 expect little from it on ranking metrics.
+
+## Feature screening (`feature_screening`)
+
+SEFR computes each feature's weight on its own, from that feature's class means, so a feature
+that has nothing to do with the residuals still gets a weight. With many such features the
+oblique direction is mostly noise. `feature_screening` (default `3.0`) fits each node's SEFR
+direction only on the features whose weighted correlation with the node's residuals reaches that
+t-statistic, `|corr| sqrt(n_eff - 2) / sqrt(1 - corr^2)`. The strongest feature is always kept,
+and the axis-aligned candidates still see every feature. `None` fits SEFR on every feature, as
+releases up to 0.5.1 did, and reproduces their results exactly.
+
+Measured with the C++ backend and the default settings, 5-fold CV, `None` against `3.0`:
+
+| Benchmark | `None` | `3.0` | Wins/ties/losses |
+|---|---|---|---|
+| 75 PMLB classification sets, log loss | 0.809 | 0.651 | 64/0/11 |
+| same, accuracy | 0.800 | 0.806 | 38/7/30 |
+| 119 regression sets, R^2 | 0.765 | 0.793 | 80/0/39 |
+| 62 PMLB Friedman sets, R^2 | 0.834 | 0.880 | 50/0/12 |
+
+On the Friedman sets R^2 no longer falls as irrelevant features are added: at 5, 10, 25, 50 and
+100 features it goes 0.888, 0.857, 0.821, 0.768 and 0.512 without screening, and 0.887, 0.877,
+0.868, 0.891 and 0.880 with it. Fit time rose 2% to 9%. The largest losses are on small tables
+(60 to 150 rows), where a t-test has little power: up to 0.10 R^2, 0.07 accuracy and 0.23 log
+loss. Set `feature_screening=None` there, or tune it.
 
 ## Early stopping (`eval_set`, `early_stopping_rounds`)
 
