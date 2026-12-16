@@ -280,6 +280,12 @@ def _cpp_random_seed(random_state) -> int:
     return int(rng.randint(0, np.iinfo(np.uint32).max, dtype=np.int64))
 
 
+def _cpp_feature_screening(feature_screening) -> float:
+    # The core takes a plain double and screens only when it is positive. A threshold of 0 keeps
+    # every feature, so mapping None to 0.0 changes nothing.
+    return 0.0 if feature_screening is None else float(feature_screening)
+
+
 def _should_use_cpp(use_cpp: bool | None) -> bool:
     if use_cpp is False:
         return False
@@ -521,6 +527,35 @@ def _best_axis_split(
     return j_out, thr, best_gain
 
 
+def _screened_feature_mask(
+    X: np.ndarray,
+    residuals: np.ndarray,
+    sample_weight: np.ndarray,
+    min_t: float,
+) -> np.ndarray:
+    """Columns of ``X`` whose weighted correlation with ``residuals`` has ``|t| >= min_t``.
+
+    ``t = |corr| sqrt(n_eff - 2) / sqrt(1 - corr^2)`` with Kish's effective sample size
+    ``n_eff = (sum w)^2 / sum w^2``. The column with the largest ``|t|`` is always kept, so the
+    mask is never empty. A column that is constant on the weighted rows gets ``t = 0``.
+    """
+    w = sample_weight
+    sw = float(w.sum())
+    Xc = X - (w @ X) / sw
+    rc = residuals - float(w @ residuals) / sw
+    vx = w @ (Xc * Xc)
+    vr = float(w @ (rc * rc))
+    corr = ((w * rc) @ Xc) / np.sqrt(np.maximum(vx * vr, 1e-300))
+    corr = np.clip(corr, -0.999999, 0.999999)
+    n_eff = sw * sw / max(float(w @ w), 1e-300)
+    t = np.abs(corr) * np.sqrt(max(n_eff - 2.0, 1.0)) / np.sqrt(1.0 - corr * corr)
+    t[vx <= 0.0] = 0.0
+    keep = t >= min_t
+    if not keep.any():
+        keep[int(np.argmax(t))] = True
+    return keep
+
+
 @dataclass
 class _SEFRTreeNode:
     is_leaf: bool
@@ -554,6 +589,7 @@ class _SEFRTree:
         split_mode: str,
         reg_lambda: float,
         rng,
+        feature_screening: float | None = None,
     ) -> _SEFRTreeNode:
         n = idx.shape[0]
         r_n = residuals[idx]
@@ -607,6 +643,13 @@ class _SEFRTree:
         if np.any(nondegen):
             X_fit = np.zeros_like(X_n)
             X_fit[:, nondegen] = (X_n[:, nondegen] - lo[nondegen]) / feat_span[nondegen]
+            if feature_screening is not None:
+                # SEFR weighs every feature on its own, so features unrelated to the residuals
+                # still get weights and blur the direction. Keep only the features that track
+                # the residuals; a zeroed column gets SEFR weight 0, like a constant one.
+                cols = np.flatnonzero(nondegen)
+                keep = _screened_feature_mask(X_fit[:, cols], r_n, w_n, feature_screening)
+                X_fit[:, cols[~keep]] = 0.0
 
             sefr = SEFR(kernel="linear")
             try:
@@ -706,6 +749,7 @@ class _SEFRTree:
             split_mode=split_mode,
             reg_lambda=reg_lambda,
             rng=rng,
+            feature_screening=feature_screening,
         )
         node.right = _SEFRTree._grow(
             X,
@@ -722,6 +766,7 @@ class _SEFRTree:
             split_mode=split_mode,
             reg_lambda=reg_lambda,
             rng=rng,
+            feature_screening=feature_screening,
         )
         return node
 
@@ -741,6 +786,7 @@ class _SEFRTree:
         split_mode: str = "hybrid_sampled",
         reg_lambda: float = 0.0,
         rng=None,
+        feature_screening: float | None = None,
     ) -> "_SEFRTree":
         if split_mode not in SPLIT_MODE_OPTIONS:
             raise ValueError(
@@ -765,6 +811,7 @@ class _SEFRTree:
             split_mode=split_mode,
             reg_lambda=reg_lambda,
             rng=rng,
+            feature_screening=feature_screening,
         )
         return cls(root)
 
@@ -879,6 +926,16 @@ class PrismBoostClassifier(ClassifierMixin, BaseEstimator):
         classification, where a nearly pure leaf has ``h = p (1 - p)`` close to zero and the
         unregularized step can drive the softmax to saturation.
 
+    feature_screening : float or None, default=3.0
+        Which features the SEFR direction may use at each node. SEFR gives every feature its
+        own weight, without regard to the others, so features unrelated to the residuals
+        still get weights and blur the direction. With a number, a node fits SEFR only on the
+        features whose weighted correlation with its residuals reaches that t-statistic,
+        ``|corr| sqrt(n_eff - 2) / sqrt(1 - corr^2)`` with ``n_eff = (sum w)^2 / sum w^2``;
+        the strongest feature is always kept. 3.0 keeps a feature unrelated to the residuals
+        about 0.3% of the time. ``None`` uses every feature, as releases up to 0.5.1 did.
+        Axis-aligned candidates are not screened.
+
     second_order : bool, default=True
         Whether to use curvature. With ``True`` (Newton boosting) the split gain
         is ``G_L^2/H_L + G_R^2/H_R - G^2/H`` and each leaf takes the Newton step
@@ -946,6 +1003,7 @@ min_samples_split_, subsample_, split_mode_
         "scale_pos_weight": [Interval(Real, 0.0, None, closed="neither"), None],
         "split_mode": [StrOptions(set(SPLIT_MODE_OPTIONS) | {"auto"})],
         "reg_lambda": [Interval(Real, 0.0, None, closed="left")],
+        "feature_screening": [Interval(Real, 0.0, None, closed="left"), None],
         "second_order": ["boolean"],
         "random_state": ["random_state"],
         "use_cpp": ["boolean", None],
@@ -965,6 +1023,7 @@ min_samples_split_, subsample_, split_mode_
         scale_pos_weight=None,
         split_mode: str = "auto",
         reg_lambda: float = 0.0,
+        feature_screening: float | None = 3.0,
         second_order: bool = True,
         random_state=None,
         use_cpp=None,
@@ -980,6 +1039,7 @@ min_samples_split_, subsample_, split_mode_
         self.scale_pos_weight = scale_pos_weight
         self.split_mode = split_mode
         self.reg_lambda = reg_lambda
+        self.feature_screening = feature_screening
         self.second_order = second_order
         self.random_state = random_state
         self.use_cpp = use_cpp
@@ -1026,6 +1086,9 @@ min_samples_split_, subsample_, split_mode_
             self.second_order = True  # pickled before the parameter existed
         if not hasattr(self, "reg_lambda"):
             self.reg_lambda = 0.0  # pickled before the parameter existed
+        if not hasattr(self, "feature_screening"):
+            # pickled before the parameter existed, when every feature reached SEFR
+            self.feature_screening = None
         if not hasattr(self, "early_stopping_rounds"):
             self.early_stopping_rounds = None  # pickled before the parameter existed
         _backfill_resolved_params(self)
@@ -1167,6 +1230,7 @@ min_samples_split_, subsample_, split_mode_
                 subsample=self.subsample_,
                 split_mode=self.split_mode_,
                 reg_lambda=float(self.reg_lambda),
+                feature_screening=_cpp_feature_screening(self.feature_screening),
                 random_state=_cpp_random_seed(self.random_state),
             )
             X_c = np.ascontiguousarray(X, dtype=np.float64)
@@ -1267,6 +1331,7 @@ min_samples_split_, subsample_, split_mode_
                 second_order=self.second_order,
                 split_mode=self.split_mode_,
                 reg_lambda=float(self.reg_lambda),
+                feature_screening=self.feature_screening,
                 rng=rng,
             )
             self.trees_.append(tree)
@@ -1351,6 +1416,7 @@ min_samples_split_, subsample_, split_mode_
                     second_order=self.second_order,
                     split_mode=self.split_mode_,
                     reg_lambda=float(self.reg_lambda),
+                    feature_screening=self.feature_screening,
                     rng=rng,
                 )
                 stage_trees.append(tree)
@@ -1453,7 +1519,9 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
     training set shape by :func:`auto_boosting_config`; see ``auto_config_`` for what was
     derived. ``reg_lambda`` (default 0.0) is the L2 penalty on leaf weights, entering the leaf
     as ``sum(w r) / (sum(w) + reg_lambda)`` and the split gain as ``G^2 / (H + reg_lambda)``.
-    ``early_stopping_rounds`` works as in the classifier, with mean squared error on
+    ``feature_screening`` (default 3.0) works as in the classifier: each node fits SEFR only on
+    the features whose correlation with its residuals reaches that t-statistic, and ``None``
+    uses every feature. ``early_stopping_rounds`` works as in the classifier, with mean squared error on
     ``eval_set`` as the validation loss; ``validation_loss_`` and ``best_iteration_`` are set
     the same way.
 
@@ -1471,6 +1539,7 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
         "subsample": [Interval(Real, 0.0, 1.0, closed="right"), StrOptions({"auto"})],
         "split_mode": [StrOptions(set(SPLIT_MODE_OPTIONS) | {"auto"})],
         "reg_lambda": [Interval(Real, 0.0, None, closed="left")],
+        "feature_screening": [Interval(Real, 0.0, None, closed="left"), None],
         "random_state": ["random_state"],
         "use_cpp": ["boolean", None],
         "early_stopping_rounds": [Interval(Integral, 1, None, closed="left"), None],
@@ -1487,6 +1556,7 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
         subsample="auto",
         split_mode: str = "auto",
         reg_lambda: float = 0.0,
+        feature_screening: float | None = 3.0,
         random_state=None,
         use_cpp=None,
         early_stopping_rounds=None,
@@ -1499,6 +1569,7 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
         self.subsample = subsample
         self.split_mode = split_mode
         self.reg_lambda = reg_lambda
+        self.feature_screening = feature_screening
         self.random_state = random_state
         self.use_cpp = use_cpp
         self.early_stopping_rounds = early_stopping_rounds
@@ -1545,6 +1616,9 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
             self.__dict__.update(state)
         if not hasattr(self, "early_stopping_rounds"):
             self.early_stopping_rounds = None  # pickled before the parameter existed
+        if not hasattr(self, "feature_screening"):
+            # pickled before the parameter existed, when every feature reached SEFR
+            self.feature_screening = None
         _backfill_resolved_params(self)
 
     def save(self, path):
@@ -1649,6 +1723,7 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
                 subsample=self.subsample_,
                 split_mode=self.split_mode_,
                 reg_lambda=float(self.reg_lambda),
+                feature_screening=_cpp_feature_screening(self.feature_screening),
                 random_state=_cpp_random_seed(self.random_state),
             )
             X_c = np.ascontiguousarray(X, dtype=np.float64)
@@ -1709,6 +1784,7 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
                 regression=True,
                 split_mode=self.split_mode_,
                 reg_lambda=float(self.reg_lambda),
+                feature_screening=self.feature_screening,
                 rng=rng,
             )
             self.trees_.append(tree)

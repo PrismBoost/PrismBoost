@@ -89,7 +89,8 @@ public:
         double subsample = 1.0,
         const std::string& split_mode = "hybrid_sampled",
         double reg_lambda = 0.0,
-        uint32_t random_state = 0
+        uint32_t random_state = 0,
+        double feature_screening = 0.0
     )
         : n_estimators_(n_estimators),
           learning_rate_(learning_rate),
@@ -99,7 +100,8 @@ public:
           subsample_(subsample),
           split_mode_(sefrboost::parse_split_mode(split_mode)),
           reg_lambda_(reg_lambda),
-          random_state_(random_state) {}
+          random_state_(random_state),
+          feature_screening_(feature_screening) {}
 
     void fit(
         py::array_t<double> X,
@@ -168,6 +170,7 @@ public:
             subsample_,
             split_mode_,
             reg_lambda_,
+            feature_screening_,
             random_state_,
             validation.set,
             sefrboost::TimeBudget{time_limit}
@@ -336,6 +339,8 @@ private:
     // the fitted trees, prediction never reads it, and every `fit` builds a fresh core.
     double reg_lambda_;
     uint32_t random_state_;
+    // Fit-time only, like reg_lambda_, so it is not serialized either.
+    double feature_screening_;
     bool fitted_ = false;
     int n_features_in_ = 0;
     int n_classes_ = 0;
@@ -353,7 +358,8 @@ public:
         double subsample = 1.0,
         const std::string& split_mode = "hybrid_sampled",
         double reg_lambda = 0.0,
-        uint32_t random_state = 0
+        uint32_t random_state = 0,
+        double feature_screening = 0.0
     )
         : n_estimators_(n_estimators),
           learning_rate_(learning_rate),
@@ -363,7 +369,8 @@ public:
           subsample_(subsample),
           split_mode_(sefrboost::parse_split_mode(split_mode)),
           reg_lambda_(reg_lambda),
-          random_state_(random_state) {}
+          random_state_(random_state),
+          feature_screening_(feature_screening) {}
 
     void fit(
         py::array_t<double> X,
@@ -424,6 +431,7 @@ public:
             subsample_,
             split_mode_,
             reg_lambda_,
+            feature_screening_,
             random_state_,
             validation.set,
             sefrboost::TimeBudget{time_limit}
@@ -511,6 +519,8 @@ private:
     // the fitted trees, prediction never reads it, and every `fit` builds a fresh core.
     double reg_lambda_;
     uint32_t random_state_;
+    // Fit-time only, like reg_lambda_, so it is not serialized either.
+    double feature_screening_;
     bool fitted_ = false;
     int n_features_in_ = 0;
     sefrboost::RegressorModel model_;
@@ -521,7 +531,7 @@ PYBIND11_MODULE(_sefr_boost_core, m) {
 
     py::class_<SEFRBoostClassifierCore>(m, "SEFRBoostClassifierCore")
         .def(
-            py::init<int, double, int, int, int, double, std::string, double, uint32_t>(),
+            py::init<int, double, int, int, int, double, std::string, double, uint32_t, double>(),
             py::arg("n_estimators") = 100,
             py::arg("learning_rate") = 0.1,
             py::arg("max_depth") = 3,
@@ -530,7 +540,8 @@ PYBIND11_MODULE(_sefr_boost_core, m) {
             py::arg("subsample") = 1.0,
             py::arg("split_mode") = "hybrid_sampled",
             py::arg("reg_lambda") = 0.0,
-            py::arg("random_state") = 0
+            py::arg("random_state") = 0,
+            py::arg("feature_screening") = 0.0
         )
         .def(
             "fit",
@@ -557,7 +568,7 @@ PYBIND11_MODULE(_sefr_boost_core, m) {
 
     py::class_<SEFRBoostRegressorCore>(m, "SEFRBoostRegressorCore")
         .def(
-            py::init<int, double, int, int, int, double, std::string, double, uint32_t>(),
+            py::init<int, double, int, int, int, double, std::string, double, uint32_t, double>(),
             py::arg("n_estimators") = 100,
             py::arg("learning_rate") = 0.1,
             py::arg("max_depth") = 3,
@@ -566,7 +577,8 @@ PYBIND11_MODULE(_sefr_boost_core, m) {
             py::arg("subsample") = 1.0,
             py::arg("split_mode") = "hybrid_sampled",
             py::arg("reg_lambda") = 0.0,
-            py::arg("random_state") = 0
+            py::arg("random_state") = 0,
+            py::arg("feature_screening") = 0.0
         )
         .def(
             "fit",

@@ -178,6 +178,101 @@ std::vector<int> axis_feature_subset(int n_features, std::mt19937& rng) {
     return all;
 }
 
+// Zero the columns of the row-major `X_fit` (n x p) whose weighted correlation with `r` stays
+// below `min_t` as a t-statistic, `|corr| sqrt(n_eff - 2) / sqrt(1 - corr^2)` with
+// `n_eff = (sum w)^2 / sum w^2`. Only columns flagged in `active` are candidates; the one with
+// the largest t is always kept. A zeroed column gets SEFR weight 0, as a constant one does.
+// Mirrors `_screened_feature_mask` in prism_boost.py.
+void screen_features(
+    std::vector<double>& X_fit,
+    int n,
+    int p,
+    const std::vector<char>& active,
+    const double* r,
+    const double* w,
+    double min_t
+) {
+    double sw = 0.0;
+    double sww = 0.0;
+    double swr = 0.0;
+    std::vector<double> mean(static_cast<size_t>(p), 0.0);
+    for (int i = 0; i < n; ++i) {
+        const double wi = w[i];
+        sw += wi;
+        sww += wi * wi;
+        swr += wi * r[i];
+        const double* row = X_fit.data() + static_cast<size_t>(i) * static_cast<size_t>(p);
+        for (int j = 0; j < p; ++j) {
+            mean[static_cast<size_t>(j)] += wi * row[j];
+        }
+    }
+    if (sw <= 0.0) {
+        return;
+    }
+    const double r_mean = swr / sw;
+    for (double& m : mean) {
+        m /= sw;
+    }
+
+    std::vector<double> vx(static_cast<size_t>(p), 0.0);
+    std::vector<double> cov(static_cast<size_t>(p), 0.0);
+    double vr = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const double wi = w[i];
+        const double rc = r[i] - r_mean;
+        vr += wi * rc * rc;
+        const double* row = X_fit.data() + static_cast<size_t>(i) * static_cast<size_t>(p);
+        for (int j = 0; j < p; ++j) {
+            const double xc = row[j] - mean[static_cast<size_t>(j)];
+            vx[static_cast<size_t>(j)] += wi * xc * xc;
+            cov[static_cast<size_t>(j)] += wi * rc * xc;
+        }
+    }
+
+    const double n_eff = sw * sw / std::max(sww, 1e-300);
+    const double dof = std::sqrt(std::max(n_eff - 2.0, 1.0));
+    std::vector<char> keep(static_cast<size_t>(p), 0);
+    bool any_kept = false;
+    int best_j = -1;
+    double best_t = -1.0;
+    for (int j = 0; j < p; ++j) {
+        if (!active[static_cast<size_t>(j)]) {
+            continue;
+        }
+        double t = 0.0;
+        if (vx[static_cast<size_t>(j)] > 0.0) {
+            const double corr = clip(
+                cov[static_cast<size_t>(j)] /
+                    std::sqrt(std::max(vx[static_cast<size_t>(j)] * vr, 1e-300)),
+                -0.999999,
+                0.999999
+            );
+            t = std::abs(corr) * dof / std::sqrt(1.0 - corr * corr);
+        }
+        if (t > best_t) {
+            best_t = t;
+            best_j = j;
+        }
+        if (t >= min_t) {
+            keep[static_cast<size_t>(j)] = 1;
+            any_kept = true;
+        }
+    }
+    if (best_j < 0) {
+        return;
+    }
+    if (!any_kept) {
+        keep[static_cast<size_t>(best_j)] = 1;
+    }
+    for (int j = 0; j < p; ++j) {
+        if (active[static_cast<size_t>(j)] && !keep[static_cast<size_t>(j)]) {
+            for (int i = 0; i < n; ++i) {
+                X_fit[static_cast<size_t>(i) * static_cast<size_t>(p) + static_cast<size_t>(j)] = 0.0;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 SplitMode parse_split_mode(const std::string& mode) {
@@ -473,6 +568,7 @@ Tree grow_tree(
     bool regression,
     SplitMode split_mode,
     double reg_lambda,
+    double feature_screening,
     std::mt19937& rng
 ) {
     Tree tree;
@@ -603,6 +699,13 @@ Tree grow_tree(
                             (xrow[j] - lo[static_cast<size_t>(j)]) / span;
                     }
                 }
+            }
+            if (feature_screening > 0.0) {
+                // SEFR weighs every feature on its own, so features unrelated to the residuals
+                // still get weights and blur the direction. Keep only those that track them.
+                screen_features(
+                    X_fit, n, n_features, nondegen, r_n.data(), w_n.data(), feature_screening
+                );
             }
 
             std::vector<double> coef_scaled;
@@ -790,6 +893,7 @@ ClassifierModel fit_classifier(
     double subsample,
     SplitMode split_mode,
     double reg_lambda,
+    double feature_screening,
     uint32_t random_state,
     const ValidationSet& validation,
     const TimeBudget& time_budget
@@ -886,6 +990,7 @@ ClassifierModel fit_classifier(
                 false,
                 split_mode,
                 reg_lambda,
+                feature_screening,
                 rng
             );
             model.trees_flat.push_back(std::move(tree));
@@ -1009,6 +1114,7 @@ ClassifierModel fit_classifier(
                 false,
                 split_mode,
                 reg_lambda,
+                feature_screening,
                 rng
             );
             model.trees_flat.push_back(std::move(tree));
@@ -1058,6 +1164,7 @@ RegressorModel fit_regressor(
     double subsample,
     SplitMode split_mode,
     double reg_lambda,
+    double feature_screening,
     uint32_t random_state,
     const ValidationSet& validation,
     const TimeBudget& time_budget
@@ -1121,6 +1228,7 @@ RegressorModel fit_regressor(
             true,
             split_mode,
             reg_lambda,
+            feature_screening,
             rng
         );
         model.trees.push_back(std::move(tree));

@@ -134,6 +134,10 @@ std::tuple<int, double, double> best_axis_split(
     double reg_lambda
 );
 
+// `feature_screening`, when positive, is the minimum t-statistic of a feature's weighted
+// correlation with the node's residuals for it to enter that node's SEFR fit (the strongest
+// feature always enters). `<= 0` fits SEFR on every feature, as releases up to 0.5.1 did.
+// Axis-aligned candidates are not screened.
 Tree grow_tree(
     const double* X,
     int n_samples,
@@ -149,6 +153,7 @@ Tree grow_tree(
     bool regression,
     SplitMode split_mode,
     double reg_lambda,
+    double feature_screening,
     std::mt19937& rng
 );
 
@@ -174,6 +179,7 @@ ClassifierModel fit_classifier(
     double subsample,
     SplitMode split_mode,
     double reg_lambda,
+    double feature_screening,
     uint32_t random_state,
     const ValidationSet& validation = ValidationSet(),
     const TimeBudget& time_budget = TimeBudget()
@@ -193,6 +199,7 @@ RegressorModel fit_regressor(
     double subsample,
     SplitMode split_mode,
     double reg_lambda,
+    double feature_screening,
     uint32_t random_state,
     const ValidationSet& validation = ValidationSet(),
     const TimeBudget& time_budget = TimeBudget()
