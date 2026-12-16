@@ -2,7 +2,7 @@
 
 Notable changes per release. Dates are release dates on PyPI.
 
-## Unreleased
+## 0.6.0 (2026-12-17)
 
 ### Results change on upgrade
 
@@ -11,7 +11,7 @@ Notable changes per release. Dates are release dates on PyPI.
   node's residuals reaches a t-statistic of 3 (the strongest feature is always kept). SEFR weighs
   every feature on its own, so before this, features unrelated to the residuals still got
   weights and blurred the direction. Axis-aligned candidates are not screened.
-  **`feature_screening=None` reproduces 0.5.1 bit for bit**, on both backends.
+  **`feature_screening=None` reproduces 0.5.1 bit for bit**, on both backends (#7).
 
   With the C++ backend and default settings, 5-fold CV: log loss on 75 PMLB classification sets
   0.809 to 0.651 (better on 64), accuracy 0.800 to 0.806 (38 wins, 30 losses, not significant);
