@@ -1,17 +1,267 @@
 #include "sefr_boost.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
+#include <utility>
+
+#ifdef _WIN32
+#include <process.h>
+#define PRISMBOOST_GETPID _getpid
+#else
+#include <unistd.h>
+#define PRISMBOOST_GETPID getpid
+#endif
 
 namespace sefrboost {
 
 namespace {
 
 constexpr double kSplitNone = std::numeric_limits<double>::quiet_NaN();
+
+// The count set by the innermost ThreadLimit alive on this thread; 0 when there is none.
+int& thread_limit() {
+    thread_local int limit = 0;
+    return limit;
+}
+
+// Threads for the per-feature and per-row loops of a fit or a prediction. Each parallel loop
+// writes its results by index, every sum still adds rows in their sequential order, and
+// per-feature results are reduced in feature order, so a fit returns the same bits for any
+// thread count. A ThreadLimit on the calling thread sets the count; without one,
+// PRISMBOOST_NUM_THREADS does, and unset or <= 0 means all hardware threads.
+int max_threads() {
+    int n = thread_limit();
+    if (n <= 0) {
+        const char* env = std::getenv("PRISMBOOST_NUM_THREADS");
+        n = env ? std::atoi(env) : 0;
+    }
+    if (n <= 0) {
+        n = static_cast<int>(std::thread::hardware_concurrency());
+    }
+    return std::max(1, n);
+}
+
+// Below this many element operations a loop runs on the calling thread: starting threads costs
+// tens of microseconds, which small nodes do not repay.
+constexpr double kMinParallelWork = 2.0e5;
+
+// A pool of worker threads, started on first use and kept for the life of the process (it is never
+// destroyed, so interpreter exit does not wait on it). One job runs at a time: a caller that finds
+// the pool busy, or a call made from inside a job, runs its tasks on its own thread instead. A child
+// process after fork() starts a new pool, as the parent's threads do not exist there.
+class ThreadPool {
+public:
+    explicit ThreadPool(int workers) {
+        for (int i = 0; i < workers; ++i) {
+            std::thread(&ThreadPool::work, this).detach();
+        }
+        size_ = workers;
+    }
+
+    int size() const { return size_; }
+
+    // Runs f(t) for t in [0, n_tasks) on the caller and up to `helpers` workers. Returns false,
+    // without running anything, when the pool is busy with another caller's job.
+    bool run(int n_tasks, int helpers, const std::function<void(int)>& f) {
+        std::unique_lock<std::mutex> job_lock(job_mutex_, std::try_to_lock);
+        if (!job_lock.owns_lock()) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            job_ = &f;
+            n_tasks_ = n_tasks;
+            next_.store(0);
+            done_ = 0;
+            slots_ = helpers;
+            ++generation_;
+        }
+        wake_.notify_all();
+        in_job() = true;
+        int mine = 0;
+        for (int t = next_.fetch_add(1); t < n_tasks; t = next_.fetch_add(1)) {
+            f(t);
+            ++mine;
+        }
+        in_job() = false;
+        std::unique_lock<std::mutex> lock(mutex_);
+        done_ += mine;
+        finished_.wait(lock, [&] { return done_ >= n_tasks_ && running_ == 0; });
+        job_ = nullptr;
+        return true;
+    }
+
+    static bool& in_job() {
+        thread_local bool flag = false;
+        return flag;
+    }
+
+private:
+    void work() {
+        unsigned long long seen = 0;
+        for (;;) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            wake_.wait(lock, [&] { return generation_ != seen; });
+            seen = generation_;
+            if (job_ == nullptr || slots_ <= 0) {
+                continue;
+            }
+            --slots_;
+            ++running_;
+            const std::function<void(int)>* f = job_;
+            const int n_tasks = n_tasks_;
+            lock.unlock();
+            in_job() = true;
+            int mine = 0;
+            for (int t = next_.fetch_add(1); t < n_tasks; t = next_.fetch_add(1)) {
+                (*f)(t);
+                ++mine;
+            }
+            in_job() = false;
+            lock.lock();
+            done_ += mine;
+            --running_;
+            if (done_ >= n_tasks_ && running_ == 0) {
+                finished_.notify_all();
+            }
+        }
+    }
+
+    int size_ = 0;
+    std::mutex job_mutex_;
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::condition_variable finished_;
+    const std::function<void(int)>* job_ = nullptr;
+    int n_tasks_ = 0;
+    std::atomic<int> next_{0};
+    int done_ = 0;
+    int slots_ = 0;
+    int running_ = 0;
+    unsigned long long generation_ = 0;
+};
+
+ThreadPool& pool() {
+    static std::mutex create_mutex;
+    static ThreadPool* instance = nullptr;
+    static long owner = 0;
+    std::lock_guard<std::mutex> lock(create_mutex);
+    if (instance == nullptr || owner != static_cast<long>(PRISMBOOST_GETPID())) {
+        const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+        instance = new ThreadPool(hw - 1);
+        owner = static_cast<long>(PRISMBOOST_GETPID());
+    }
+    return *instance;
+}
+
+// Run f(t) for every t in [0, n_tasks), on up to max_threads() threads when `work` is large enough.
+// f must not throw.
+template <class F>
+void parallel_tasks(int n_tasks, double work, F&& f) {
+    int threads = std::min(max_threads(), n_tasks);
+    if (work < kMinParallelWork || ThreadPool::in_job()) {
+        threads = 1;
+    }
+    if (threads > 1) {
+        ThreadPool& p = pool();
+        const std::function<void(int)> task = [&f](int t) { f(t); };
+        if (p.run(n_tasks, std::min(threads - 1, p.size()), task)) {
+            return;
+        }
+    }
+    for (int t = 0; t < n_tasks; ++t) {
+        f(t);
+    }
+}
+
+// Positions 0..n-1 ordered by `values`, ties kept in position order: the order a stable sort by
+// `<` gives (-0.0 and +0.0 compare equal, as with `<`). Values must not be NaN. An LSD radix sort
+// on order-preserving 64-bit keys, 11 bits per pass; passes in which every key has the same digit
+// are skipped, which is common for columns with few distinct values. Small inputs use std::sort on
+// (value, position) pairs, which gives the same order.
+void stable_order(const double* values, int n, std::vector<int>& order) {
+    order.resize(static_cast<size_t>(n));
+    if (n < 2048) {
+        std::vector<std::pair<double, int>> v(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            v[static_cast<size_t>(i)] = {values[i], i};
+        }
+        std::sort(v.begin(), v.end());
+        for (int i = 0; i < n; ++i) {
+            order[static_cast<size_t>(i)] = v[static_cast<size_t>(i)].second;
+        }
+        return;
+    }
+    constexpr int kBits = 11;
+    constexpr int kBuckets = 1 << kBits;
+    constexpr int kPasses = 6;
+    std::vector<uint64_t> key(static_cast<size_t>(n));
+    std::vector<uint64_t> key_tmp(static_cast<size_t>(n));
+    std::vector<int> pos_tmp(static_cast<size_t>(n));
+    std::vector<int> count(static_cast<size_t>(kPasses) * kBuckets, 0);
+    for (int i = 0; i < n; ++i) {
+        double v = values[i];
+        if (v == 0.0) {
+            v = 0.0;
+        }
+        uint64_t b;
+        std::memcpy(&b, &v, sizeof(b));
+        b = (b >> 63) ? ~b : (b | 0x8000000000000000ULL);
+        key[static_cast<size_t>(i)] = b;
+        order[static_cast<size_t>(i)] = i;
+        for (int pass = 0; pass < kPasses; ++pass) {
+            ++count[static_cast<size_t>(pass) * kBuckets + ((b >> (pass * kBits)) & (kBuckets - 1))];
+        }
+    }
+    for (int pass = 0; pass < kPasses; ++pass) {
+        int* c = count.data() + static_cast<size_t>(pass) * kBuckets;
+        const int shift = pass * kBits;
+        if (c[(key[0] >> shift) & (kBuckets - 1)] == n) {
+            continue;
+        }
+        int sum = 0;
+        for (int d = 0; d < kBuckets; ++d) {
+            const int k = c[d];
+            c[d] = sum;
+            sum += k;
+        }
+        for (int i = 0; i < n; ++i) {
+            const uint64_t b = key[static_cast<size_t>(i)];
+            const int dst = c[(b >> shift) & (kBuckets - 1)]++;
+            key_tmp[static_cast<size_t>(dst)] = b;
+            pos_tmp[static_cast<size_t>(dst)] = order[static_cast<size_t>(i)];
+        }
+        key.swap(key_tmp);
+        order.swap(pos_tmp);
+    }
+}
+
+// [begin, end) of chunk c when [0, n) is cut into `chunks` near-equal pieces.
+std::pair<int, int> chunk_range(int n, int chunks, int c) {
+    const long long b = static_cast<long long>(n) * c / chunks;
+    const long long e = static_cast<long long>(n) * (c + 1) / chunks;
+    return {static_cast<int>(b), static_cast<int>(e)};
+}
+
+// Chunk counts for loops over rows (`n` items) and over features (`p` items).
+int row_chunks(int n) {
+    return std::max(1, std::min(4 * max_threads(), n / 4096 + 1));
+}
+
+int feature_blocks(int p) {
+    return std::max(1, std::min(max_threads(), p));
+}
 
 double clip(double x, double lo, double hi) {
     return std::max(lo, std::min(hi, x));
@@ -195,17 +445,25 @@ void screen_features(
     double sw = 0.0;
     double sww = 0.0;
     double swr = 0.0;
-    std::vector<double> mean(static_cast<size_t>(p), 0.0);
     for (int i = 0; i < n; ++i) {
         const double wi = w[i];
         sw += wi;
         sww += wi * wi;
         swr += wi * r[i];
-        const double* row = X_fit.data() + static_cast<size_t>(i) * static_cast<size_t>(p);
-        for (int j = 0; j < p; ++j) {
-            mean[static_cast<size_t>(j)] += wi * row[j];
-        }
     }
+    std::vector<double> mean(static_cast<size_t>(p), 0.0);
+    const int blocks = feature_blocks(p);
+    const double work = static_cast<double>(n) * static_cast<double>(p);
+    parallel_tasks(blocks, work, [&](int b) {
+        const auto [j0, j1] = chunk_range(p, blocks, b);
+        for (int i = 0; i < n; ++i) {
+            const double wi = w[i];
+            const double* row = X_fit.data() + static_cast<size_t>(i) * static_cast<size_t>(p);
+            for (int j = j0; j < j1; ++j) {
+                mean[static_cast<size_t>(j)] += wi * row[j];
+            }
+        }
+    });
     if (sw <= 0.0) {
         return;
     }
@@ -221,13 +479,20 @@ void screen_features(
         const double wi = w[i];
         const double rc = r[i] - r_mean;
         vr += wi * rc * rc;
-        const double* row = X_fit.data() + static_cast<size_t>(i) * static_cast<size_t>(p);
-        for (int j = 0; j < p; ++j) {
-            const double xc = row[j] - mean[static_cast<size_t>(j)];
-            vx[static_cast<size_t>(j)] += wi * xc * xc;
-            cov[static_cast<size_t>(j)] += wi * rc * xc;
-        }
     }
+    parallel_tasks(blocks, work, [&](int b) {
+        const auto [j0, j1] = chunk_range(p, blocks, b);
+        for (int i = 0; i < n; ++i) {
+            const double wi = w[i];
+            const double rc = r[i] - r_mean;
+            const double* row = X_fit.data() + static_cast<size_t>(i) * static_cast<size_t>(p);
+            for (int j = j0; j < j1; ++j) {
+                const double xc = row[j] - mean[static_cast<size_t>(j)];
+                vx[static_cast<size_t>(j)] += wi * xc * xc;
+                cov[static_cast<size_t>(j)] += wi * rc * xc;
+            }
+        }
+    });
 
     const double n_eff = sw * sw / std::max(sww, 1e-300);
     const double dof = std::sqrt(std::max(n_eff - 2.0, 1.0));
@@ -264,13 +529,119 @@ void screen_features(
     if (!any_kept) {
         keep[static_cast<size_t>(best_j)] = 1;
     }
-    for (int j = 0; j < p; ++j) {
-        if (active[static_cast<size_t>(j)] && !keep[static_cast<size_t>(j)]) {
-            for (int i = 0; i < n; ++i) {
-                X_fit[static_cast<size_t>(i) * static_cast<size_t>(p) + static_cast<size_t>(j)] = 0.0;
+    const int chunks = row_chunks(n);
+    parallel_tasks(chunks, work, [&](int c) {
+        const auto [i0, i1] = chunk_range(n, chunks, c);
+        for (int j = 0; j < p; ++j) {
+            if (active[static_cast<size_t>(j)] && !keep[static_cast<size_t>(j)]) {
+                for (int i = i0; i < i1; ++i) {
+                    X_fit[static_cast<size_t>(i) * static_cast<size_t>(p) + static_cast<size_t>(j)] = 0.0;
+                }
             }
         }
+    });
+}
+
+// Best axis-aligned split over the node rows `rows` of the full row-major X (n_total x p), with the
+// node's residuals, weights and hessians in node order. Each feature sorts (value, position)
+// pairs, which orders ties by position exactly as a stable sort of the positions does, and the
+// features run in parallel; the best is taken in feature order, so the result equals the old
+// sequential search on a node-local copy of X.
+std::tuple<int, double, double> axis_split_rows(
+    const double* X,
+    int p,
+    const int* rows,
+    int n,
+    const double* residuals,
+    const double* sample_weight,
+    const double* hessian,
+    int min_samples_leaf,
+    const int* feature_indices,
+    int n_features_subset,
+    double reg_lambda
+) {
+    const int msl = std::max(1, min_samples_leaf);
+    if (n < 2 * msl) {
+        return {-1, 0.0, -std::numeric_limits<double>::infinity()};
     }
+
+    const int p_use = feature_indices ? n_features_subset : p;
+    double g_total = 0.0;
+    double h_total = 0.0;
+    for (int i = 0; i < n; ++i) {
+        g_total += sample_weight[i] * residuals[i];
+        h_total += sample_weight[i] * hessian[i];
+    }
+    h_total += reg_lambda + kEps;
+
+    std::vector<double> f_gain(static_cast<size_t>(p_use), -std::numeric_limits<double>::infinity());
+    std::vector<double> f_thr(static_cast<size_t>(p_use), 0.0);
+    const double work = static_cast<double>(n) * static_cast<double>(p_use) * 20.0;
+    parallel_tasks(p_use, work, [&](int fj) {
+        const int col = feature_indices ? feature_indices[fj] : fj;
+        std::vector<double> col_v(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            col_v[static_cast<size_t>(i)] =
+                X[static_cast<size_t>(rows[i]) * static_cast<size_t>(p) + static_cast<size_t>(col)];
+        }
+        std::vector<int> order;
+        stable_order(col_v.data(), n, order);
+
+        std::vector<double> gr(static_cast<size_t>(n));
+        std::vector<double> gh(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            const int idx = order[static_cast<size_t>(i)];
+            gr[static_cast<size_t>(i)] = sample_weight[idx] * residuals[idx];
+            gh[static_cast<size_t>(i)] = sample_weight[idx] * hessian[idx];
+        }
+
+        double best_gain = -std::numeric_limits<double>::infinity();
+        double best_thr = 0.0;
+        double cum_g = 0.0;
+        double cum_h = 0.0;
+        for (int i = 0; i < n - 1; ++i) {
+            cum_g += gr[static_cast<size_t>(i)];
+            cum_h += gh[static_cast<size_t>(i)];
+            const int n_left = i + 1;
+            const int n_right = n - n_left;
+            if (n_left < msl || n_right < msl) {
+                continue;
+            }
+            const double va = col_v[static_cast<size_t>(order[static_cast<size_t>(i)])];
+            const double vb = col_v[static_cast<size_t>(order[static_cast<size_t>(i + 1)])];
+            if (!(va < vb)) {
+                continue;
+            }
+            const double g_left = cum_g;
+            const double h_left = cum_h + reg_lambda + kEps;
+            const double g_right = g_total - g_left;
+            const double h_right = h_total - cum_h + kEps;
+            const double gain =
+                (g_left * g_left) / h_left + (g_right * g_right) / h_right -
+                (g_total * g_total) / h_total;
+            if (std::isfinite(gain) && gain > best_gain) {
+                best_gain = gain;
+                best_thr = 0.5 * (va + vb);
+            }
+        }
+        f_gain[static_cast<size_t>(fj)] = best_gain;
+        f_thr[static_cast<size_t>(fj)] = best_thr;
+    });
+
+    int best_j = -1;
+    double best_thr = 0.0;
+    double best_gain = -std::numeric_limits<double>::infinity();
+    for (int fj = 0; fj < p_use; ++fj) {
+        if (f_gain[static_cast<size_t>(fj)] > best_gain) {
+            best_gain = f_gain[static_cast<size_t>(fj)];
+            best_thr = f_thr[static_cast<size_t>(fj)];
+            best_j = feature_indices ? feature_indices[fj] : fj;
+        }
+    }
+    if (best_j < 0 || !(best_gain > 0.0)) {
+        return {-1, 0.0, best_gain};
+    }
+    return {best_j, best_thr, best_gain};
 }
 
 }  // namespace
@@ -343,20 +714,25 @@ void fit_sefr_linear(
     double w_neg = 0.0;
 
     for (int i = 0; i < n; ++i) {
-        const double* row = X + static_cast<size_t>(i) * static_cast<size_t>(p);
-        const double w = sample_weight[i];
         if (y_bin[i] == 1) {
-            w_pos += w;
-            for (int j = 0; j < p; ++j) {
-                avg_pos[static_cast<size_t>(j)] += w * row[j];
-            }
+            w_pos += sample_weight[i];
         } else {
-            w_neg += w;
-            for (int j = 0; j < p; ++j) {
-                avg_neg[static_cast<size_t>(j)] += w * row[j];
-            }
+            w_neg += sample_weight[i];
         }
     }
+    const int blocks = feature_blocks(p);
+    const double work = static_cast<double>(n) * static_cast<double>(p);
+    parallel_tasks(blocks, work, [&](int b) {
+        const auto [j0, j1] = chunk_range(p, blocks, b);
+        for (int i = 0; i < n; ++i) {
+            const double* row = X + static_cast<size_t>(i) * static_cast<size_t>(p);
+            const double w = sample_weight[i];
+            double* avg = y_bin[i] == 1 ? avg_pos.data() : avg_neg.data();
+            for (int j = j0; j < j1; ++j) {
+                avg[j] += w * row[j];
+            }
+        }
+    });
 
     if (w_pos <= 0.0 || w_neg <= 0.0) {
         throw std::runtime_error("SEFR requires both classes present");
@@ -374,9 +750,17 @@ void fit_sefr_linear(
     double neg_score_sum = 0.0;
     int pos_count = 0;
     int neg_count = 0;
+    std::vector<double> scores(static_cast<size_t>(n));
+    const int chunks = row_chunks(n);
+    parallel_tasks(chunks, work, [&](int c) {
+        const auto [i0, i1] = chunk_range(n, chunks, c);
+        for (int i = i0; i < i1; ++i) {
+            scores[static_cast<size_t>(i)] =
+                dot_row(X + static_cast<size_t>(i) * static_cast<size_t>(p), coef_out, p);
+        }
+    });
     for (int i = 0; i < n; ++i) {
-        const double* row = X + static_cast<size_t>(i) * static_cast<size_t>(p);
-        const double score = dot_row(row, coef_out, p);
+        const double score = scores[static_cast<size_t>(i)];
         if (y_bin[i] == 1) {
             pos_score_sum += sample_weight[i] * score;
             ++pos_count;
@@ -407,11 +791,8 @@ std::pair<double, double> best_split_threshold(
         return {kSplitNone, -std::numeric_limits<double>::infinity()};
     }
 
-    std::vector<int> order(static_cast<size_t>(n));
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        return proj[a] < proj[b];
-    });
+    std::vector<int> order;
+    stable_order(proj, n, order);
 
     std::vector<double> gr(static_cast<size_t>(n));
     std::vector<double> gh(static_cast<size_t>(n));
@@ -477,11 +858,184 @@ std::tuple<int, double, double> best_axis_split(
     int n_features_subset,
     double reg_lambda
 ) {
+    std::vector<int> rows(static_cast<size_t>(std::max(n, 0)));
+    std::iota(rows.begin(), rows.end(), 0);
+    return axis_split_rows(
+        X, p, rows.data(), n, residuals, sample_weight, hessian, min_samples_leaf, feature_indices,
+        n_features_subset, reg_lambda
+    );
+}
+
+namespace {
+
+// Column-major node helpers for grow_tree. Column j of a node with n rows is data[j*n, j*n+n).
+// Every per-feature sum adds the rows in node order and every per-row dot product adds the
+// features in index order, matching the row-major functions above to the bit.
+
+// screen_features on a column-major scaled copy.
+void screen_columns(
+    double* S,
+    int n,
+    int p,
+    const std::vector<char>& active,
+    const double* r,
+    const double* w,
+    double min_t
+) {
+    double sw = 0.0;
+    double sww = 0.0;
+    double swr = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const double wi = w[i];
+        sw += wi;
+        sww += wi * wi;
+        swr += wi * r[i];
+    }
+    const double work = static_cast<double>(n) * static_cast<double>(p);
+    std::vector<double> mean(static_cast<size_t>(p), 0.0);
+    parallel_tasks(p, work, [&](int j) {
+        const double* col = S + static_cast<size_t>(j) * static_cast<size_t>(n);
+        double m = 0.0;
+        for (int i = 0; i < n; ++i) {
+            m += w[i] * col[i];
+        }
+        mean[static_cast<size_t>(j)] = m;
+    });
+    if (sw <= 0.0) {
+        return;
+    }
+    const double r_mean = swr / sw;
+    for (double& m : mean) {
+        m /= sw;
+    }
+
+    std::vector<double> rc(static_cast<size_t>(n));
+    double vr = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const double wi = w[i];
+        const double c = r[i] - r_mean;
+        rc[static_cast<size_t>(i)] = c;
+        vr += wi * c * c;
+    }
+    std::vector<double> vx(static_cast<size_t>(p), 0.0);
+    std::vector<double> cov(static_cast<size_t>(p), 0.0);
+    parallel_tasks(p, work, [&](int j) {
+        const double* col = S + static_cast<size_t>(j) * static_cast<size_t>(n);
+        const double mj = mean[static_cast<size_t>(j)];
+        double v = 0.0;
+        double cv = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double wi = w[i];
+            const double xc = col[i] - mj;
+            v += wi * xc * xc;
+            cv += wi * rc[static_cast<size_t>(i)] * xc;
+        }
+        vx[static_cast<size_t>(j)] = v;
+        cov[static_cast<size_t>(j)] = cv;
+    });
+
+    const double n_eff = sw * sw / std::max(sww, 1e-300);
+    const double dof = std::sqrt(std::max(n_eff - 2.0, 1.0));
+    std::vector<char> keep(static_cast<size_t>(p), 0);
+    bool any_kept = false;
+    int best_j = -1;
+    double best_t = -1.0;
+    for (int j = 0; j < p; ++j) {
+        if (!active[static_cast<size_t>(j)]) {
+            continue;
+        }
+        double t = 0.0;
+        if (vx[static_cast<size_t>(j)] > 0.0) {
+            const double corr = clip(
+                cov[static_cast<size_t>(j)] /
+                    std::sqrt(std::max(vx[static_cast<size_t>(j)] * vr, 1e-300)),
+                -0.999999,
+                0.999999
+            );
+            t = std::abs(corr) * dof / std::sqrt(1.0 - corr * corr);
+        }
+        if (t > best_t) {
+            best_t = t;
+            best_j = j;
+        }
+        if (t >= min_t) {
+            keep[static_cast<size_t>(j)] = 1;
+            any_kept = true;
+        }
+    }
+    if (best_j < 0) {
+        return;
+    }
+    if (!any_kept) {
+        keep[static_cast<size_t>(best_j)] = 1;
+    }
+    for (int j = 0; j < p; ++j) {
+        if (active[static_cast<size_t>(j)] && !keep[static_cast<size_t>(j)]) {
+            double* col = S + static_cast<size_t>(j) * static_cast<size_t>(n);
+            std::fill(col, col + n, 0.0);
+        }
+    }
+}
+
+// The SEFR coefficients of fit_sefr_linear on a column-major scaled copy (the intercept is not
+// needed by grow_tree). Throws, as fit_sefr_linear does, when a class has no weight.
+void sefr_columns(
+    const double* S,
+    int n,
+    int p,
+    const int* y_bin,
+    const double* sample_weight,
+    std::vector<double>& coef_out
+) {
+    coef_out.assign(static_cast<size_t>(p), 0.0);
+    double w_pos = 0.0;
+    double w_neg = 0.0;
+    for (int i = 0; i < n; ++i) {
+        if (y_bin[i] == 1) {
+            w_pos += sample_weight[i];
+        } else {
+            w_neg += sample_weight[i];
+        }
+    }
+    if (w_pos <= 0.0 || w_neg <= 0.0) {
+        throw std::runtime_error("SEFR requires both classes present");
+    }
+    const double work = static_cast<double>(n) * static_cast<double>(p);
+    parallel_tasks(p, work, [&](int j) {
+        const double* col = S + static_cast<size_t>(j) * static_cast<size_t>(n);
+        double a_pos = 0.0;
+        double a_neg = 0.0;
+        for (int i = 0; i < n; ++i) {
+            if (y_bin[i] == 1) {
+                a_pos += sample_weight[i] * col[i];
+            } else {
+                a_neg += sample_weight[i] * col[i];
+            }
+        }
+        a_pos /= w_pos;
+        a_neg /= w_neg;
+        const double denom = a_pos + a_neg + 1e-7;
+        coef_out[static_cast<size_t>(j)] = (a_pos - a_neg) / denom;
+    });
+}
+
+// axis_split_rows on a column-major copy of the node's raw values.
+std::tuple<int, double, double> axis_split_columns(
+    const double* C,
+    int n,
+    const double* residuals,
+    const double* sample_weight,
+    const double* hessian,
+    int min_samples_leaf,
+    const int* feature_indices,
+    int n_features_subset,
+    int p,
+    double reg_lambda
+) {
     const int msl = std::max(1, min_samples_leaf);
     if (n < 2 * msl) {
         return {-1, 0.0, -std::numeric_limits<double>::infinity()};
     }
-
     const int p_use = feature_indices ? n_features_subset : p;
     double g_total = 0.0;
     double h_total = 0.0;
@@ -491,28 +1045,23 @@ std::tuple<int, double, double> best_axis_split(
     }
     h_total += reg_lambda + kEps;
 
-    int best_j = -1;
-    double best_thr = 0.0;
-    double best_gain = -std::numeric_limits<double>::infinity();
-
-    std::vector<int> order(static_cast<size_t>(n));
-    std::vector<double> gr(static_cast<size_t>(n));
-    std::vector<double> gh(static_cast<size_t>(n));
-
-    for (int fj = 0; fj < p_use; ++fj) {
+    std::vector<double> f_gain(static_cast<size_t>(p_use), -std::numeric_limits<double>::infinity());
+    std::vector<double> f_thr(static_cast<size_t>(p_use), 0.0);
+    const double work = static_cast<double>(n) * static_cast<double>(p_use) * 20.0;
+    parallel_tasks(p_use, work, [&](int fj) {
         const int col = feature_indices ? feature_indices[fj] : fj;
-        std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-            return X[static_cast<size_t>(a) * static_cast<size_t>(p) + static_cast<size_t>(col)] <
-                   X[static_cast<size_t>(b) * static_cast<size_t>(p) + static_cast<size_t>(col)];
-        });
-
+        const double* col_v = C + static_cast<size_t>(col) * static_cast<size_t>(n);
+        std::vector<int> order;
+        stable_order(col_v, n, order);
+        std::vector<double> gr(static_cast<size_t>(n));
+        std::vector<double> gh(static_cast<size_t>(n));
         for (int i = 0; i < n; ++i) {
             const int idx = order[static_cast<size_t>(i)];
             gr[static_cast<size_t>(i)] = sample_weight[idx] * residuals[idx];
             gh[static_cast<size_t>(i)] = sample_weight[idx] * hessian[idx];
         }
-
+        double best_gain = -std::numeric_limits<double>::infinity();
+        double best_thr = 0.0;
         double cum_g = 0.0;
         double cum_h = 0.0;
         for (int i = 0; i < n - 1; ++i) {
@@ -523,12 +1072,8 @@ std::tuple<int, double, double> best_axis_split(
             if (n_left < msl || n_right < msl) {
                 continue;
             }
-            const int idx_a = order[static_cast<size_t>(i)];
-            const int idx_b = order[static_cast<size_t>(i + 1)];
-            const double va =
-                X[static_cast<size_t>(idx_a) * static_cast<size_t>(p) + static_cast<size_t>(col)];
-            const double vb =
-                X[static_cast<size_t>(idx_b) * static_cast<size_t>(p) + static_cast<size_t>(col)];
+            const double va = col_v[order[static_cast<size_t>(i)]];
+            const double vb = col_v[order[static_cast<size_t>(i + 1)]];
             if (!(va < vb)) {
                 continue;
             }
@@ -541,17 +1086,30 @@ std::tuple<int, double, double> best_axis_split(
                 (g_total * g_total) / h_total;
             if (std::isfinite(gain) && gain > best_gain) {
                 best_gain = gain;
-                best_j = col;
                 best_thr = 0.5 * (va + vb);
             }
         }
-    }
+        f_gain[static_cast<size_t>(fj)] = best_gain;
+        f_thr[static_cast<size_t>(fj)] = best_thr;
+    });
 
+    int best_j = -1;
+    double best_thr = 0.0;
+    double best_gain = -std::numeric_limits<double>::infinity();
+    for (int fj = 0; fj < p_use; ++fj) {
+        if (f_gain[static_cast<size_t>(fj)] > best_gain) {
+            best_gain = f_gain[static_cast<size_t>(fj)];
+            best_thr = f_thr[static_cast<size_t>(fj)];
+            best_j = feature_indices ? feature_indices[fj] : fj;
+        }
+    }
     if (best_j < 0 || !(best_gain > 0.0)) {
         return {-1, 0.0, best_gain};
     }
     return {best_j, best_thr, best_gain};
 }
+
+}  // namespace
 
 Tree grow_tree(
     const double* X,
@@ -581,6 +1139,10 @@ Tree grow_tree(
 
     tree.nodes.emplace_back();
     tree.root = 0;
+    // The scaled copy of a node's rows for the SEFR fit, reused by every node of this tree (a node
+    // never has more rows than the root). Each node writes all n x n_features entries it reads.
+    std::vector<double> fit_buf;
+    std::vector<double> col_buf;
     std::vector<Frame> stack;
     stack.push_back({idx, depth, 0, false});
 
@@ -652,22 +1214,44 @@ Tree grow_tree(
             y_bin[static_cast<size_t>(i)] = r_n[static_cast<size_t>(i)] > 0.0 ? 1 : 0;
         }
 
+        // The node's rows, column-major (see screen_columns), and their scaled copy for SEFR.
+        const size_t need = static_cast<size_t>(n) * static_cast<size_t>(n_features);
+        if (col_buf.size() < need) {
+            col_buf.resize(need);
+        }
+        if (fit_buf.size() < need) {
+            fit_buf.resize(need);
+        }
+        double* C = col_buf.data();
+        double* S = fit_buf.data();
+        const size_t nn = static_cast<size_t>(n);
+        const double node_work = static_cast<double>(n) * static_cast<double>(n_features);
+        const int chunks = row_chunks(n);
+        parallel_tasks(chunks, node_work, [&](int c) {
+            const auto [i0, i1] = chunk_range(n, chunks, c);
+            for (int i = i0; i < i1; ++i) {
+                const int row = frame.idx[static_cast<size_t>(i)];
+                const double* xrow = X + static_cast<size_t>(row) * static_cast<size_t>(n_features);
+                for (int j = 0; j < n_features; ++j) {
+                    C[static_cast<size_t>(j) * nn + static_cast<size_t>(i)] = xrow[j];
+                }
+            }
+        });
+
         std::vector<double> lo(static_cast<size_t>(n_features), 0.0);
         std::vector<double> hi(static_cast<size_t>(n_features), 0.0);
         std::vector<char> nondegen(static_cast<size_t>(n_features), 0);
-        for (int j = 0; j < n_features; ++j) {
-            lo[static_cast<size_t>(j)] = std::numeric_limits<double>::infinity();
-            hi[static_cast<size_t>(j)] = -std::numeric_limits<double>::infinity();
-        }
-        for (int i = 0; i < n; ++i) {
-            const int row = frame.idx[static_cast<size_t>(i)];
-            const double* xrow = X + static_cast<size_t>(row) * static_cast<size_t>(n_features);
-            for (int j = 0; j < n_features; ++j) {
-                const double v = xrow[j];
-                lo[static_cast<size_t>(j)] = std::min(lo[static_cast<size_t>(j)], v);
-                hi[static_cast<size_t>(j)] = std::max(hi[static_cast<size_t>(j)], v);
+        parallel_tasks(n_features, node_work, [&](int j) {
+            const double* col = C + static_cast<size_t>(j) * nn;
+            double l = std::numeric_limits<double>::infinity();
+            double h = -std::numeric_limits<double>::infinity();
+            for (int i = 0; i < n; ++i) {
+                l = std::min(l, col[i]);
+                h = std::max(h, col[i]);
             }
-        }
+            lo[static_cast<size_t>(j)] = l;
+            hi[static_cast<size_t>(j)] = h;
+        });
         for (int j = 0; j < n_features; ++j) {
             if (hi[static_cast<size_t>(j)] > lo[static_cast<size_t>(j)]) {
                 nondegen[static_cast<size_t>(j)] = 1;
@@ -688,38 +1272,28 @@ Tree grow_tree(
         }
 
         if (any_nondegen) {
-            std::vector<double> X_fit(static_cast<size_t>(n) * static_cast<size_t>(n_features), 0.0);
-            for (int i = 0; i < n; ++i) {
-                const int row = frame.idx[static_cast<size_t>(i)];
-                const double* xrow = X + static_cast<size_t>(row) * static_cast<size_t>(n_features);
-                for (int j = 0; j < n_features; ++j) {
-                    if (nondegen[static_cast<size_t>(j)]) {
-                        const double span = hi[static_cast<size_t>(j)] - lo[static_cast<size_t>(j)];
-                        X_fit[static_cast<size_t>(i) * static_cast<size_t>(n_features) + static_cast<size_t>(j)] =
-                            (xrow[j] - lo[static_cast<size_t>(j)]) / span;
+            parallel_tasks(n_features, node_work, [&](int j) {
+                const double* col = C + static_cast<size_t>(j) * nn;
+                double* out = S + static_cast<size_t>(j) * nn;
+                if (nondegen[static_cast<size_t>(j)]) {
+                    const double l = lo[static_cast<size_t>(j)];
+                    const double span = hi[static_cast<size_t>(j)] - l;
+                    for (int i = 0; i < n; ++i) {
+                        out[i] = (col[i] - l) / span;
                     }
+                } else {
+                    std::fill(out, out + n, 0.0);
                 }
-            }
+            });
             if (feature_screening > 0.0) {
                 // SEFR weighs every feature on its own, so features unrelated to the residuals
                 // still get weights and blur the direction. Keep only those that track them.
-                screen_features(
-                    X_fit, n, n_features, nondegen, r_n.data(), w_n.data(), feature_screening
-                );
+                screen_columns(S, n, n_features, nondegen, r_n.data(), w_n.data(), feature_screening);
             }
 
             std::vector<double> coef_scaled;
-            double intercept0 = 0.0;
             try {
-                fit_sefr_linear(
-                    X_fit.data(),
-                    n,
-                    n_features,
-                    y_bin.data(),
-                    rw.data(),
-                    coef_scaled,
-                    intercept0
-                );
+                sefr_columns(S, n, n_features, y_bin.data(), rw.data(), coef_scaled);
                 for (int j = 0; j < n_features; ++j) {
                     if (nondegen[static_cast<size_t>(j)]) {
                         const double span = hi[static_cast<size_t>(j)] - lo[static_cast<size_t>(j)];
@@ -727,11 +1301,18 @@ Tree grow_tree(
                     }
                 }
                 sanitize_coef(coef);
-                for (int i = 0; i < n; ++i) {
-                    const int row = frame.idx[static_cast<size_t>(i)];
-                    const double* xrow = X + static_cast<size_t>(row) * static_cast<size_t>(n_features);
-                    proj[static_cast<size_t>(i)] = dot_row(xrow, coef, n_features);
-                }
+                // proj[i] = dot_row(row i, coef): features added in index order for every row.
+                parallel_tasks(chunks, node_work, [&](int c) {
+                    const auto [i0, i1] = chunk_range(n, chunks, c);
+                    std::fill(proj.begin() + i0, proj.begin() + i1, 0.0);
+                    for (int j = 0; j < n_features; ++j) {
+                        const double cj = coef[static_cast<size_t>(j)];
+                        const double* col = C + static_cast<size_t>(j) * nn;
+                        for (int i = i0; i < i1; ++i) {
+                            proj[static_cast<size_t>(i)] += col[i] * cj;
+                        }
+                    }
+                });
                 auto split = best_split_threshold(
                     proj.data(),
                     r_n.data(),
@@ -765,22 +1346,16 @@ Tree grow_tree(
                     feat_ptr = feat_idx.data();
                     feat_n = static_cast<int>(feat_idx.size());
                 }
-                std::vector<double> X_n(static_cast<size_t>(n) * static_cast<size_t>(n_features));
-                for (int i = 0; i < n; ++i) {
-                    const int row = frame.idx[static_cast<size_t>(i)];
-                    const double* xrow = X + static_cast<size_t>(row) * static_cast<size_t>(n_features);
-                    std::copy(xrow, xrow + n_features, X_n.begin() + static_cast<size_t>(i) * static_cast<size_t>(n_features));
-                }
-                auto axis = best_axis_split(
-                    X_n.data(),
+                auto axis = axis_split_columns(
+                    C,
                     n,
-                    n_features,
                     r_n.data(),
                     w_n.data(),
                     hess.data(),
                     min_samples_leaf,
                     feat_ptr,
                     feat_n,
+                    n_features,
                     reg_lambda
                 );
                 axis_j = std::get<0>(axis);
@@ -865,16 +1440,21 @@ std::vector<double> predict_tree(
         return out;
     }
 
-    for (int i = 0; i < n_samples; ++i) {
-        const double* row = X + static_cast<size_t>(i) * static_cast<size_t>(n_features);
-        int node_id = tree.root;
-        while (!tree.nodes[static_cast<size_t>(node_id)].is_leaf) {
-            const auto& node = tree.nodes[static_cast<size_t>(node_id)];
-            const double score = dot_row(row, node.coef, n_features) + node.intercept;
-            node_id = score <= 0.0 ? node.left : node.right;
+    const int chunks = row_chunks(n_samples);
+    const double work = static_cast<double>(n_samples) * static_cast<double>(n_features) * 4.0;
+    parallel_tasks(chunks, work, [&](int c) {
+        const auto [i0, i1] = chunk_range(n_samples, chunks, c);
+        for (int i = i0; i < i1; ++i) {
+            const double* row = X + static_cast<size_t>(i) * static_cast<size_t>(n_features);
+            int node_id = tree.root;
+            while (!tree.nodes[static_cast<size_t>(node_id)].is_leaf) {
+                const auto& node = tree.nodes[static_cast<size_t>(node_id)];
+                const double score = dot_row(row, node.coef, n_features) + node.intercept;
+                node_id = score <= 0.0 ? node.left : node.right;
+            }
+            out[static_cast<size_t>(i)] = tree.nodes[static_cast<size_t>(node_id)].value;
         }
-        out[static_cast<size_t>(i)] = tree.nodes[static_cast<size_t>(node_id)].value;
-    }
+    });
     return out;
 }
 
@@ -1381,5 +1961,11 @@ std::size_t regressor_model_size_bytes(const RegressorModel& model) {
     }
     return bytes;
 }
+
+ThreadLimit::ThreadLimit(int n_threads) : previous_(thread_limit()) {
+    thread_limit() = std::max(0, n_threads);
+}
+
+ThreadLimit::~ThreadLimit() { thread_limit() = previous_; }
 
 }  // namespace sefrboost

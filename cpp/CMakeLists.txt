@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(pybind11 CONFIG REQUIRED)
+find_package(Threads REQUIRED)
 
 pybind11_add_module(
     _sefr_boost_core
@@ -16,6 +17,8 @@ pybind11_add_module(
 )
 
 target_include_directories(_sefr_boost_core PRIVATE include)
+# The split search runs on a pool of std::thread workers.
+target_link_libraries(_sefr_boost_core PRIVATE Threads::Threads)
 
 # The split search uses NaN (`kSplitNone`) and -infinity (the initial best gain) as sentinels,
 # which fast-math tells the compiler cannot occur: `-ffast-math` implies `-ffinite-math-only`, so
