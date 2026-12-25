@@ -7,6 +7,7 @@ kept as aliases for the names used before the project was renamed.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from numbers import Integral, Real
@@ -284,6 +285,17 @@ def _cpp_feature_screening(feature_screening) -> float:
     # The core takes a plain double and screens only when it is positive. A threshold of 0 keeps
     # every feature, so mapping None to 0.0 changes nothing.
     return 0.0 if feature_screening is None else float(feature_screening)
+
+
+def _cpp_n_threads(n_jobs) -> int:
+    # The core takes a thread count where 0 means its default: PRISMBOOST_NUM_THREADS if set,
+    # else every hardware thread. Negative n_jobs count back from the CPU count, as in
+    # scikit-learn: -1 is every CPU, -2 all but one.
+    if n_jobs is None:
+        return 0
+    if n_jobs < 0:
+        return max(1, (os.cpu_count() or 1) + 1 + int(n_jobs))
+    return int(n_jobs)
 
 
 def _should_use_cpp(use_cpp: bool | None) -> bool:
@@ -955,6 +967,13 @@ class PrismBoostClassifier(ClassifierMixin, BaseEstimator):
         installed), training and prediction run in the C++ backend for much faster
         fit/predict. Set ``False`` to force the pure-Python implementation.
 
+    n_jobs : int or None, default=None
+        Threads the C++ backend uses to fit and predict. ``None`` uses the
+        ``PRISMBOOST_NUM_THREADS`` environment variable when it is set, else every CPU;
+        ``-1`` uses every CPU and ``-2`` all but one. The model is the same for any value,
+        bit for bit, since every sum adds its terms in the same order whatever the thread
+        count. Small tables run on one thread regardless. The pure-Python backend ignores it.
+
     early_stopping_rounds : int or None, default=None
         Stop training once the log loss on ``eval_set`` (passed to :meth:`fit`) has not
         improved for this many stages, and keep only the stages up to the best one.
@@ -1007,6 +1026,11 @@ min_samples_split_, subsample_, split_mode_
         "second_order": ["boolean"],
         "random_state": ["random_state"],
         "use_cpp": ["boolean", None],
+        "n_jobs": [
+            Interval(Integral, 1, None, closed="left"),
+            Interval(Integral, None, -1, closed="right"),
+            None,
+        ],
         "early_stopping_rounds": [Interval(Integral, 1, None, closed="left"), None],
     }
 
@@ -1027,6 +1051,7 @@ min_samples_split_, subsample_, split_mode_
         second_order: bool = True,
         random_state=None,
         use_cpp=None,
+        n_jobs=None,
         early_stopping_rounds=None,
     ):
         self.n_estimators = n_estimators
@@ -1043,6 +1068,7 @@ min_samples_split_, subsample_, split_mode_
         self.second_order = second_order
         self.random_state = random_state
         self.use_cpp = use_cpp
+        self.n_jobs = n_jobs
         self.early_stopping_rounds = early_stopping_rounds
 
     if SKLEARN_V1_6_OR_LATER:
@@ -1091,6 +1117,8 @@ min_samples_split_, subsample_, split_mode_
             self.feature_screening = None
         if not hasattr(self, "early_stopping_rounds"):
             self.early_stopping_rounds = None  # pickled before the parameter existed
+        if not hasattr(self, "n_jobs"):
+            self.n_jobs = None  # pickled before the parameter existed
         _backfill_resolved_params(self)
 
     def save(self, path):
@@ -1247,6 +1275,7 @@ min_samples_split_, subsample_, split_mode_
                 X_c,
                 y_idx.astype(np.int64),
                 sample_weight=ew,
+                n_threads=_cpp_n_threads(self.n_jobs),
                 **val_kwargs,
             )
             self.trees_ = []
@@ -1463,7 +1492,7 @@ min_samples_split_, subsample_, split_mode_
             )
         if hasattr(self, "_cpp_core_"):
             return self._cpp_core_.decision_function(
-                np.ascontiguousarray(X, dtype=np.float64)
+                np.ascontiguousarray(X, dtype=np.float64), n_threads=_cpp_n_threads(self.n_jobs)
             )
         if self.n_classes_ == 2:
             F = np.full(X.shape[0], self.init_score_, dtype=np.float64)
@@ -1523,7 +1552,8 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
     the features whose correlation with its residuals reaches that t-statistic, and ``None``
     uses every feature. ``early_stopping_rounds`` works as in the classifier, with mean squared error on
     ``eval_set`` as the validation loss; ``validation_loss_`` and ``best_iteration_`` are set
-    the same way.
+    the same way. ``n_jobs`` (default ``None``, every CPU) sets the C++ backend's threads, as in
+    the classifier, and does not change the model.
 
     Notes
     -----
@@ -1542,6 +1572,11 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
         "feature_screening": [Interval(Real, 0.0, None, closed="left"), None],
         "random_state": ["random_state"],
         "use_cpp": ["boolean", None],
+        "n_jobs": [
+            Interval(Integral, 1, None, closed="left"),
+            Interval(Integral, None, -1, closed="right"),
+            None,
+        ],
         "early_stopping_rounds": [Interval(Integral, 1, None, closed="left"), None],
     }
 
@@ -1559,6 +1594,7 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
         feature_screening: float | None = 3.0,
         random_state=None,
         use_cpp=None,
+        n_jobs=None,
         early_stopping_rounds=None,
     ):
         self.n_estimators = n_estimators
@@ -1572,6 +1608,7 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
         self.feature_screening = feature_screening
         self.random_state = random_state
         self.use_cpp = use_cpp
+        self.n_jobs = n_jobs
         self.early_stopping_rounds = early_stopping_rounds
 
     if SKLEARN_V1_6_OR_LATER:
@@ -1619,6 +1656,8 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
         if not hasattr(self, "feature_screening"):
             # pickled before the parameter existed, when every feature reached SEFR
             self.feature_screening = None
+        if not hasattr(self, "n_jobs"):
+            self.n_jobs = None  # pickled before the parameter existed
         _backfill_resolved_params(self)
 
     def save(self, path):
@@ -1736,7 +1775,9 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
                         "early_stopping_rounds": self.early_stopping_rounds or 0,
                     }
                 )
-            self._cpp_core_.fit(X_c, y, sample_weight=sw, **val_kwargs)
+            self._cpp_core_.fit(
+                X_c, y, sample_weight=sw, n_threads=_cpp_n_threads(self.n_jobs), **val_kwargs
+            )
             self.trees_ = []
             if validation is not None:
                 _set_validation_results(
@@ -1832,7 +1873,9 @@ class PrismBoostRegressor(RegressorMixin, BaseEstimator):
                 force_all_finite=True,
             )
         if hasattr(self, "_cpp_core_"):
-            return self._cpp_core_.predict(np.ascontiguousarray(X, dtype=np.float64))
+            return self._cpp_core_.predict(
+                np.ascontiguousarray(X, dtype=np.float64), n_threads=_cpp_n_threads(self.n_jobs)
+            )
         out = np.full(X.shape[0], self.init_score_, dtype=np.float64)
         for tree in self.trees_:
             out = out + self.learning_rate_ * tree.predict(X)

@@ -20,6 +20,20 @@ enum class SplitMode : int {
 
 SplitMode parse_split_mode(const std::string& mode);
 
+// Sets how many threads the fits and predictions made on the calling thread use, while the object
+// is alive; n_threads <= 0 keeps the default (PRISMBOOST_NUM_THREADS if set, else every hardware
+// thread). Results are the same for any thread count.
+class ThreadLimit {
+public:
+    explicit ThreadLimit(int n_threads);
+    ~ThreadLimit();
+    ThreadLimit(const ThreadLimit&) = delete;
+    ThreadLimit& operator=(const ThreadLimit&) = delete;
+
+private:
+    int previous_;
+};
+
 struct TreeNode {
     bool is_leaf = true;
     double value = 0.0;

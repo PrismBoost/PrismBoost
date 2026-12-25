@@ -2,6 +2,42 @@
 
 Notable changes per release. Dates are release dates on PyPI.
 
+## 0.7.0 (2026-12-25)
+
+### Faster, with the same results
+
+- The C++ core now uses every CPU core, and it is faster on one core as well. The model does not
+  depend on the thread count, and it is the model 0.6.0 fits: 132 fits (classifiers and
+  regressors, every split mode, subsampling, sample weights, early stopping) match the 0.6.0
+  wheel bit for bit on macOS arm64, and the tests check on every platform that 1, 2 and 3
+  threads grow the same trees. Default settings, an Apple M-series machine with 14 threads:
+
+  | Table | 0.6.0 | 0.7.0, 1 thread | 0.7.0, 14 threads |
+  |---|---|---|---|
+  | 1,000 x 10 | 0.35 s | 0.29 s | 0.30 s |
+  | 5,000 x 30 | 7.4 s | 3.2 s | 1.35 s |
+  | 20,000 x 50 | 69 s | 17.7 s | 4.3 s |
+  | 100,000 x 50 | 521 s | 92 s | 16 s |
+  | 503,775 x 89 | 1,488 s | 297 s | 61 s |
+
+  Before this, 64% of the fit time went into sorting each candidate feature for the axis-aligned
+  split search, reading it out of row-major memory. The sorts are now a stable radix sort, which
+  gives the order `std::stable_sort` gave (ties by position, -0.0 equal to +0.0). Each node copies
+  its rows once into a column-major buffer that every node of the tree reuses, where it used to
+  make two row-major copies. The per-feature and per-row loops run on a pool of threads, each sum
+  still adding its terms in the order it did before, which is why the results do not change.
+
+### Added
+
+- `n_jobs` on both estimators sets the threads used to fit and predict. `None`, the default,
+  uses the `PRISMBOOST_NUM_THREADS` environment variable when it is set and every CPU otherwise;
+  `-1` is every CPU and `-2` all but one, as in scikit-learn. The pure-Python backend ignores it.
+  If you run several fits at once in separate processes (cross-validation with `n_jobs` in
+  scikit-learn, bagged folds in AutoGluon), give each its share of the cores.
+
+  The parameter is not stored in the C++ model, so the format is unchanged, and estimators
+  pickled by earlier releases load with `n_jobs=None`.
+
 ## 0.6.0 (2026-12-17)
 
 ### Results change on upgrade

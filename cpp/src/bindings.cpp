@@ -110,8 +110,10 @@ public:
         py::object X_val = py::none(),
         py::object y_val_idx = py::none(),
         int early_stopping_rounds = 0,
-        double time_limit = 0.0
+        double time_limit = 0.0,
+        int n_threads = 0
     ) {
+        const sefrboost::ThreadLimit threads(n_threads);
         X = as_2d_c_contiguous(X, "X");
         y_idx = as_1d_int64(y_idx, "y_idx");
         const auto xbuf = X.request();
@@ -178,7 +180,8 @@ public:
         fitted_ = true;
     }
 
-    py::array_t<double> decision_function(py::array_t<double> X) const {
+    py::array_t<double> decision_function(py::array_t<double> X, int n_threads = 0) const {
+        const sefrboost::ThreadLimit threads(n_threads);
         if (!fitted_) {
             throw std::runtime_error("Model is not fitted");
         }
@@ -211,7 +214,8 @@ public:
         return out;
     }
 
-    py::array_t<double> predict_proba(py::array_t<double> X) const {
+    py::array_t<double> predict_proba(py::array_t<double> X, int n_threads = 0) const {
+        const sefrboost::ThreadLimit threads(n_threads);
         if (!fitted_) {
             throw std::runtime_error("Model is not fitted");
         }
@@ -251,8 +255,8 @@ public:
         return out;
     }
 
-    py::array_t<int64_t> predict(py::array_t<double> X) const {
-        const py::array_t<double> proba = predict_proba(X);
+    py::array_t<int64_t> predict(py::array_t<double> X, int n_threads = 0) const {
+        const py::array_t<double> proba = predict_proba(X, n_threads);
         const auto pbuf = proba.request();
         const int n_samples = static_cast<int>(pbuf.shape[0]);
         const int n_classes = static_cast<int>(pbuf.shape[1]);
@@ -379,8 +383,10 @@ public:
         py::object X_val = py::none(),
         py::object y_val = py::none(),
         int early_stopping_rounds = 0,
-        double time_limit = 0.0
+        double time_limit = 0.0,
+        int n_threads = 0
     ) {
+        const sefrboost::ThreadLimit threads(n_threads);
         X = as_2d_c_contiguous(X, "X");
         y = as_1d(y, "y");
         const auto xbuf = X.request();
@@ -439,7 +445,8 @@ public:
         fitted_ = true;
     }
 
-    py::array_t<double> predict(py::array_t<double> X) const {
+    py::array_t<double> predict(py::array_t<double> X, int n_threads = 0) const {
+        const sefrboost::ThreadLimit threads(n_threads);
         if (!fitted_) {
             throw std::runtime_error("Model is not fitted");
         }
@@ -552,13 +559,24 @@ PYBIND11_MODULE(_sefr_boost_core, m) {
             py::arg("X_val") = py::none(),
             py::arg("y_val_idx") = py::none(),
             py::arg("early_stopping_rounds") = 0,
-            py::arg("time_limit") = 0.0
+            py::arg("time_limit") = 0.0,
+            py::arg("n_threads") = 0
         )
         .def_property_readonly("validation_loss", &SEFRBoostClassifierCore::validation_loss)
         .def_property_readonly("best_iteration", &SEFRBoostClassifierCore::best_iteration)
-        .def("predict", &SEFRBoostClassifierCore::predict, py::arg("X"))
-        .def("predict_proba", &SEFRBoostClassifierCore::predict_proba, py::arg("X"))
-        .def("decision_function", &SEFRBoostClassifierCore::decision_function, py::arg("X"))
+        .def("predict", &SEFRBoostClassifierCore::predict, py::arg("X"), py::arg("n_threads") = 0)
+        .def(
+            "predict_proba",
+            &SEFRBoostClassifierCore::predict_proba,
+            py::arg("X"),
+            py::arg("n_threads") = 0
+        )
+        .def(
+            "decision_function",
+            &SEFRBoostClassifierCore::decision_function,
+            py::arg("X"),
+            py::arg("n_threads") = 0
+        )
         .def_property_readonly("fitted", &SEFRBoostClassifierCore::fitted)
         .def_property_readonly("n_features_in", &SEFRBoostClassifierCore::n_features_in)
         .def_property_readonly("n_classes", &SEFRBoostClassifierCore::n_classes)
@@ -589,11 +607,12 @@ PYBIND11_MODULE(_sefr_boost_core, m) {
             py::arg("X_val") = py::none(),
             py::arg("y_val") = py::none(),
             py::arg("early_stopping_rounds") = 0,
-            py::arg("time_limit") = 0.0
+            py::arg("time_limit") = 0.0,
+            py::arg("n_threads") = 0
         )
         .def_property_readonly("validation_loss", &SEFRBoostRegressorCore::validation_loss)
         .def_property_readonly("best_iteration", &SEFRBoostRegressorCore::best_iteration)
-        .def("predict", &SEFRBoostRegressorCore::predict, py::arg("X"))
+        .def("predict", &SEFRBoostRegressorCore::predict, py::arg("X"), py::arg("n_threads") = 0)
         .def_property_readonly("fitted", &SEFRBoostRegressorCore::fitted)
         .def_property_readonly("n_features_in", &SEFRBoostRegressorCore::n_features_in)
         .def("model_size_bytes", &SEFRBoostRegressorCore::model_size_bytes)

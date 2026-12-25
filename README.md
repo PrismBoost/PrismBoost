@@ -133,6 +133,37 @@ took 326 s; the same fit with `time_limit=3` took 3.1 s and kept 38 stages.
 Checked between stages, so a single stage on a very large table can still overshoot: this bounds
 the loop rather than guaranteeing a hard deadline. `None` (the default) means no budget.
 
+## Threads (`n_jobs`)
+
+Since 0.7.0 the C++ backend fits and predicts on every CPU core. `n_jobs` sets how many threads
+it uses: `None` (the default) takes the `PRISMBOOST_NUM_THREADS` environment variable when it is
+set and every CPU otherwise, `-1` is every CPU, `-2` all but one, and a positive number is that
+many threads.
+
+```python
+clf = PrismBoostClassifier(n_jobs=4)
+```
+
+The thread count never changes the model. Every sum adds its terms in the same order however many
+threads run, so `n_jobs=1` and `n_jobs=-1` grow the same trees, bit for bit. They are also the
+trees 0.6.0 grew: 132 fits matched the 0.6.0 wheel exactly on macOS arm64. Small nodes run on one
+thread, since starting threads would cost them more than it saves.
+
+Default settings, measured on an Apple M-series machine with 14 threads:
+
+| Table | 0.6.0 | 0.7.0, `n_jobs=1` | 0.7.0, 14 threads |
+|---|---|---|---|
+| 1,000 x 10 | 0.35 s | 0.29 s | 0.30 s |
+| 5,000 x 30 | 7.4 s | 3.2 s | 1.35 s |
+| 20,000 x 50 | 69 s | 17.7 s | 4.3 s |
+| 100,000 x 50 | 521 s | 92 s | 16 s |
+| 503,775 x 89 | 1,488 s | 297 s | 61 s |
+
+The first four tables are synthetic; the last is one cross-validation fold of a Kaggle Playground
+dataset. When several fits run at once in separate processes, as with scikit-learn's
+`cross_val_score(..., n_jobs=k)` or AutoGluon's bagging, give each fit its share of the cores
+(for example `n_jobs=1` with as many processes as cores), or they will compete for the same ones.
+
 ## Why oblique boosting?
 
 Axis-aligned GBDTs approximate curved boundaries with staircases. PrismBoost fits **linear (oblique) splits**, so decision surfaces on non-linear problems are typically smoother.
@@ -252,7 +283,7 @@ split, and it keeps its name.
   `second_order=False` selects the first-order variant, where the per-sample
   Hessian is replaced by 1 so the gain becomes variance reduction and leaves
   hold the mean residual
-- Optional C++ backend for faster fit/predict
+- C++ backend for fast fit/predict, on every CPU core, with results that do not depend on the thread count
 - sklearn estimator API (`fit`, `predict`, `predict_proba`, pipelines, pickling)
 - Works with Optuna / GridSearchCV / RandomizedSearchCV
 
